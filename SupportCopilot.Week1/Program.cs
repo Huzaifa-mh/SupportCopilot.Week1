@@ -1,103 +1,246 @@
-﻿using System.ComponentModel;
+﻿
+using System.ComponentModel;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.AI;
 using OllamaSharp;
 
-// STEP 1: Connect to Ollama (keep your tunnel URL here).
-IChatClient chatClient = new OllamaApiClient(
-    new Uri("https://posing-legitimate-outdoor-earth.trycloudflare.com/"),
-    "qwen2.5:7b");
+// ==========================================
+// STEP 1: CONNECT TO OLLAMA
+// ==========================================
 
-
-// STEP 3: The allowed values, checked in code (the model can ignore the description).
-string[] allowedCategories = ["Damaged", "Late", "WrongItem", "Refund", "Complaint", "Other"];
-
-// STEP 4: Ask the model, parse, and validate. Retry on bad output.
-async Task<(SupportTicketAnalysis? Result, List<string> Problems)> ExtractAsync(string message, int maxAttempts = 3)
+var HttpClient= new HttpClient
 {
-    List<string> lastProblems = new();
+    BaseAddress = new Uri("https://had-pub-costa-fish.trycloudflare.com/"),
+    Timeout = TimeSpan.FromMinutes(5)
+
+};
+IChatClient chatClient = new OllamaApiClient(HttpClient, "qwen2.5:7b");
+
+// ==========================================
+// STEP 2: SYSTEM PROMPT
+// ==========================================
+
+const string systemPrompt = """
+    You extract structured information from customer support messages.
+
+    Return JSON only.
+
+    Rules:
+    - orderIds: Every order number explicitly mentioned.
+      Use [] if no order number is mentioned.
+    - category: Exactly one of Damaged, Late, WrongItem,
+      Exchange, Refund, Complaint, Other.
+    - wantsRefund: True only if the customer explicitly
+      asks for their money back.
+    - urgency: An integer from 1 to 5.
+      1 = Calm question.
+      3 = Unhappy customer.
+      5 = Angry or time-critical customer.
+
+    Never invent order numbers.
+    Never return null for urgency.
+    """;
+
+// ==========================================
+// STEP 3: TEST MESSAGES
+// ==========================================
+
+// AppContext.BaseDirectory is the folder the .exe runs from,
+// which is where the file gets copied to.
+string path = Path.Combine(AppContext.BaseDirectory, "evalcases.json");
+string json = await File.ReadAllTextAsync(path);
+
+// Web defaults match camelCase JSON names ("expectedOrderIds")
+// to C# property names ("ExpectedOrderIds").
+var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+List<EvalCase> cases = JsonSerializer.Deserialize<List<EvalCase>>(json, options)!;
+
+// ==========================================
+// STEP 4: RUN THE EVAL
+// ==========================================
+int ordersCorrect = 0, refundCorrect = 0, urgencyCorrect = 0, flagged = 0;
+var failures = new List<string>();
+
+foreach (var c in cases)
+{
+    var (result, problems) = await ExtractAsync(c.Message);
+
+    if (result is null)
+    {
+        flagged++;
+        failures.Add($"FLAGGED: {c.Message}");
+        continue;
+    }
+
+    // TODO 1: compare the order lists. [1048, 1207] and [1207, 1048]
+    // must count as equal. result.OrderIds can also be null.
+    bool ordersOk = false;
+
+    bool refundOk = result.WantsRefund == c.ExpectedWantsRefund;
+
+    // TODO 2: true if result.Urgency falls between the expected min and max.
+    bool urgencyOk = false;
+
+    if (ordersOk) ordersCorrect++;
+    if (refundOk) refundCorrect++;
+    if (urgencyOk) urgencyCorrect++;
+
+    if (!ordersOk || !refundOk || !urgencyOk)
+    {
+        failures.Add($"""
+            MESSAGE:  {c.Message}
+            ORDERS:   expected [{string.Join(", ", c.ExpectedOrderIds)}], got [{string.Join(", ", result.OrderIds ?? [])}]
+            REFUND:   expected {c.ExpectedWantsRefund}, got {result.WantsRefund}
+            URGENCY:  expected {c.ExpectedUrgencyMin}-{c.ExpectedUrgencyMax}, got {result.Urgency}
+            """);
+    }
+}
+
+Console.WriteLine($"\nOrders:  {ordersCorrect}/{cases.Count}");
+Console.WriteLine($"Refund:  {refundCorrect}/{cases.Count}");
+Console.WriteLine($"Urgency: {urgencyCorrect}/{cases.Count}");
+Console.WriteLine($"Flagged for human review: {flagged}");
+
+Console.WriteLine("\n===== FAILURES =====");
+foreach (var f in failures) Console.WriteLine(f + "\n");
+
+// ==========================================
+// STEP 5: EXTRACT STRUCTURED INFORMATION
+// ==========================================
+
+async Task<(SupportTicketAnalysis? Result, List<string> Problems)>
+    ExtractAsync(string message, int maxAttempts = 3)
+{
+    List<string> lastProblems = [];
+
+    var history = new List<ChatMessage>
+    {
+        new(ChatRole.System, systemPrompt),
+        new(ChatRole.User, message)
+    };
 
     for (int attempt = 1; attempt <= maxAttempts; attempt++)
     {
+        ChatResponse<SupportTicketAnalysis>? response = null;
+
         try
         {
-            var response = await chatClient.GetResponseAsync<SupportTicketAnalysis>(
-                $"Extract the fields from this customer message:\n{message}",
-                new ChatOptions { Temperature = 0 });
+            response = await chatClient.GetResponseAsync<SupportTicketAnalysis>(
+                history,
+                new ChatOptions
+                {
+                    Temperature = 0
+                }
+            );
 
             SupportTicketAnalysis analysis = response.Result;
-            lastProblems = Validate(analysis, allowedCategories);
+
+            lastProblems = Validate(analysis);
 
             if (lastProblems.Count == 0)
+            {
                 return (analysis, lastProblems);
+            }
 
-            Console.WriteLine($"  Attempt {attempt} failed validation: {string.Join("; ", lastProblems)}");
+            Console.WriteLine(
+                $"Attempt {attempt} failed validation: {string.Join("; ", lastProblems)}"
+            );
         }
         catch (JsonException ex)
         {
-            lastProblems = [$"Invalid JSON from model: {ex.Message}"];
-            Console.WriteLine($"  Attempt {attempt} returned invalid JSON.");
+            lastProblems = [$"Invalid JSON: {ex.Message}"];
+
+            Console.WriteLine($"Attempt {attempt} returned invalid JSON.");
         }
+
+        // Give the model feedback so it can correct its answer.
+
+        history.Add(
+            new ChatMessage(
+                ChatRole.Assistant,
+                response?.Text ?? "(Invalid output)"
+            )
+        );
+
+        history.Add(
+            new ChatMessage(
+                ChatRole.User,
+                $"Your previous answer was invalid: {string.Join("; ", lastProblems)}. Please return corrected JSON."
+            )
+        );
     }
 
-    return (null, lastProblems); // Flag for a human after the last attempt.
+    return (null, lastProblems);
 }
 
-// STEP 5: Check the values in code.
-static List<string> Validate(SupportTicketAnalysis a, string[] allowedCategories)
+// ==========================================
+// STEP 6: VALIDATE THE AI RESPONSE
+// ==========================================
+
+static List<string> Validate(SupportTicketAnalysis analysis)
 {
-    var problems = new List<string>();
+    List<string> problems = [];
 
-    if (a.Urgency is null or < 1 or > 5)
-        problems.Add($"Urgency must be 1 to 5, got {a.Urgency?.ToString() ?? "null"}");
+    if (analysis.OrderIds is null)
+    {
+        problems.Add("OrderIds is missing.");
+    }
+    else if (analysis.OrderIds.Any(id => id <= 0))
+    {
+        problems.Add("Order IDs must be positive numbers.");
+    }
 
-    if (a.Category is null || !allowedCategories.Contains(a.Category))
-        problems.Add($"Unknown category '{a.Category}'");
+    if (!Enum.IsDefined(analysis.Category))
+    {
+        problems.Add("Invalid category.");
+    }
 
-    if (a.WantsRefund is null)
-        problems.Add("WantsRefund is missing");
+    if (analysis.WantsRefund is null)
+    {
+        problems.Add("WantsRefund is missing.");
+    }
+
+    if (analysis.Urgency is null or < 1 or > 5)
+    {
+        problems.Add("Urgency must be an integer between 1 and 5.");
+    }
 
     return problems;
 }
 
-// STEP 6: Run the five test messages.
-string[] messages =
-[
-    "hey so order 1043 came in today and the screen is cracked, not happy at all. can u just send me my money back?",
-    "hey so the screen is cracked, not happy at all. can u just send me my money back?",
-    "this is ridiculous, where is my package",
-    "Hey, so I have ordered a package whose order number is 1048 and 1207, both the parcel received is damaged and I want a refund for both of them. Please help me out with this issue as soon as possible.",
-    "Hi, I ordered something last week. The box came fine but the item inside is the wrong size. I'd like to exchange it, and my order is the one I placed on the 3rd, which I think is order 1051. I'm not asking for money back, just a different size. Thanks."
-];
+// ==========================================
+// STEP 7: DEFINE ALLOWED CATEGORIES
+// ==========================================
 
-for (int i = 0; i < messages.Length; i++)
+public enum TicketCategory
 {
-    Console.WriteLine($"\n=== Test {i + 1} ===");
-    var (result, problems) = await ExtractAsync(messages[i]);
-
-    if (result is null)
-    {
-        Console.WriteLine($"  FLAGGED FOR HUMAN REVIEW: {string.Join("; ", problems)}");
-        continue;
-    }
-
-    Console.WriteLine($"  Orders:   {(result.OrderIds is null ? "none" : string.Join(", ", result.OrderIds))}");
-    Console.WriteLine($"  Category: {result.Category}");
-    Console.WriteLine($"  Refund:   {result.WantsRefund}");
-    Console.WriteLine($"  Urgency:  {result.Urgency}");
+    Damaged,
+    Late,
+    WrongItem,
+    Exchange,
+    Refund,
+    Complaint,
+    Other
 }
 
-// STEP 2: Describe the output. Fields are nullable so a missing value
-// doesn't crash the parser. We check them ourselves afterwards.
+// ==========================================
+// STEP 8: DEFINE STRUCTURED OUTPUT
+// ==========================================
+
 public record SupportTicketAnalysis(
-    [property: Description("All order numbers mentioned, e.g. [1043, 1207]. Empty list if none.")]
     List<int>? OrderIds,
 
-    [property: Description("Exactly one of: Damaged, Late, WrongItem, Refund, Complaint, Other")]
-    string? Category,
+    [property: JsonConverter(typeof(JsonStringEnumConverter))]
+    TicketCategory Category,
 
-    [property: Description("True only if the customer explicitly asks for money back.")]
     bool? WantsRefund,
 
-    [property: Description("Urgency as a whole number from 1 (low) to 5 (high). Never 0.")]
-    int? Urgency);
+    int? Urgency
+);
+public record EvalCase(
+    string Message,
+    List<int> ExpectedOrderIds,
+    bool ExpectedWantsRefund,
+    int ExpectedUrgencyMin,
+    int ExpectedUrgencyMax);

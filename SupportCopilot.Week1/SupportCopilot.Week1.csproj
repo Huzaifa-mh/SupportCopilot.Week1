@@ -12,4 +12,10 @@
     <PackageReference Include="OllamaSharp" Version="5.5.3" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="evalcases.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
 </Project>

@@ -1,0 +1,38 @@
+[
+  {
+    "message": "hey so order 1043 came in today and the screen is cracked, not happy at all. can u just send me my money back?",
+    "expectedOrderIds": [ 1043 ],
+    "expectedWantsRefund": true,
+    "expectedUrgencyMin": 3,
+    "expectedUrgencyMax": 4
+  },
+  {
+    "message": "hey so the screen is cracked, not happy at all. can u just send me my money back?",
+    "expectedOrderIds": [],
+    "expectedWantsRefund": true,
+    "expectedUrgencyMin": 3,
+    "expectedUrgencyMax": 4
+  },
+  {
+    "message": "this is ridiculous, where is my package",
+    "expectedOrderIds": [],
+    "expectedWantsRefund": false,
+    "expectedUrgencyMin": 3,
+    "expectedUrgencyMax": 4
+  },
+  {
+    "message": "Hey, so I have ordered a package whose order number is 1048 and 1207, both the parcel received is damaged and I want a refund for both of them. Please help me out with this issue as soon as possible.",
+    "expectedOrderIds": [ 1048, 1207 ],
+    "expectedWantsRefund": true,
+    "expectedUrgencyMin": 4,
+    "expectedUrgencyMax": 5
+  },
+  {
+    "message": "Hi, I ordered something last week. The box came fine but the item inside is the wrong size. I'd like to exchange it, and my order is the one I placed on the 3rd, which I think is order 1051. I'm not asking for money back, just a different size. Thanks.",
+    "expectedOrderIds": [ 1051 ],
+    "expectedWantsRefund": false,
+    "expectedUrgencyMin": 1,
+    "expectedUrgencyMax": 2
+  }
+
+]
